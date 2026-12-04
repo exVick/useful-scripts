@@ -7,6 +7,34 @@ This repo provides a two-stage workflow for notebook-based assignments:
 
 The main entry point is detect_plagiarism.py. A standalone preprocessing script is also available for filtering converted files before you run detection or for one-off cleanup.
 
+## Setup
+
+Requires Python 3.12+. Dependencies: `copydetect`, `nbconvert` (provides the `jupyter nbconvert` command used for conversion) and `tqdm`.
+
+### Option A: uv (recommended)
+
+With [uv](https://docs.astral.sh/uv/) installed, run from this folder:
+
+```bash
+uv sync
+```
+
+This creates a `.venv` with the exact versions pinned in `uv.lock`. Then run the scripts with `uv run`, e.g.
+`uv run python detect_plagiarism.py --help`.
+
+### Option B: pip + requirements.txt
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Keep the environment activated when running the scripts, so the `jupyter` command is found.
+
+`requirements.txt` is generated from the uv lockfile. After changing dependencies (`uv add ...`), regenerate it with:
+`uv export --no-hashes --no-dev --no-emit-project -o requirements.txt`
+
 ## How the pipeline works
 
 Sequence in the main script:
@@ -38,6 +66,10 @@ Optional:
 - --keep-exercises 1,4
   Comma-separated exercise numbers to keep. Filtering happens after conversion
   and rewrites the converted files in place.
+  Exercises are detected by their headings in the notebook's markdown cells:
+  either markdown headings of level 2-6 (`## Exercise 1: ...`) or HTML headings
+  (`<h3>Exercise 1</h3>`, any of h1-h6). A level-1 heading (`# Exercise 1`) is
+  not recognised. Each section runs until the next exercise heading.
 - --subtract-boilerplate
   Removes boilerplate chunks and boilerplate lines from converted submission
   files in place. When this is enabled, Copydetect does not load boilerplate
@@ -64,3 +96,6 @@ Standalone preprocessing script usage:
 
 Main pipeline usage example:
 `python detect_plagiarism.py --submissions-dir "/path/submissions" --boilerplate-dir "/path/boilerplate" --report-output "/path/report.html" --output-format md --keep-exercises 1,4`
+
+With uv, prefix the commands with `uv run`, e.g.
+`uv run python detect_plagiarism.py --submissions-dir ...`

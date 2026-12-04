@@ -1,0 +1,9 @@
+[project]
+name = "plagiarism-check"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "copydetect>=0.5.0",
+    "nbconvert>=7.17.2",
+    "tqdm>=4.70.1",
+]
