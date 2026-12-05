@@ -1,10 +1,9 @@
-import os
 import sys
-import subprocess
 import re
 import shutil
 import statistics
 import argparse
+import warnings
 import zipfile
 from pathlib import Path
 from tqdm import tqdm
@@ -18,108 +17,237 @@ from preprocess_exercises import (
     remove_boilerplate,
 )
 
-# Zip archives are extracted into a sibling folder with this suffix, e.g.
-# "A1.zip" -> "A1_unzipped/". Reruns reuse the existing folder.
-UNZIP_SUFFIX = "_unzipped"
+# The original submissions and boilerplate folders are never modified.
+# Everything the pipeline produces lives in the work folder:
+#   unzipped/   files extracted from zip submissions      (cache)
+#   converted/  notebooks converted to .py/.md            (cache)
+#   prepared/   fresh copies for this run; exercise filtering and
+#               boilerplate subtraction rewrite these, and Copydetect
+#               compares them. Rebuilt on every run.
+WORK_MARKER = ".plagiarism_check_work"
+UNZIP_SUFFIX = "_unzipped"  # "A1.zip" is extracted to "A1_unzipped/"
+SUBMISSION_SUFFIXES = (".ipynb", ".py")
 
 
-def student_of(path, submissions_dir):
+def student_of(path, base_dir):
     """Name of the student a file belongs to: its top-level folder inside
-    the submissions directory (Moodle creates one folder per student)."""
-    return Path(path).relative_to(submissions_dir).parts[0]
+    the submissions folder (Moodle creates one folder per student)."""
+    return Path(path).relative_to(base_dir).parts[0]
 
 
-def _is_extracted_copy(path):
-    return any(part.endswith(UNZIP_SUFFIX) for part in Path(path).parts)
+def setup_work_dir(work_dir, submissions_dir, boilerplate_dir):
+    work_dir = Path(work_dir).resolve()
+    for protected in (Path(submissions_dir).resolve(), Path(boilerplate_dir).resolve()):
+        if work_dir == protected or work_dir.is_relative_to(protected) or protected.is_relative_to(work_dir):
+            print(f"ERROR: --work-dir must be outside {protected} (and must not contain it).")
+            sys.exit(1)
+    if work_dir.exists() and any(work_dir.iterdir()) and not (work_dir / WORK_MARKER).exists():
+        print(f"ERROR: {work_dir} exists and was not created by this script. Choose another --work-dir.")
+        sys.exit(1)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / WORK_MARKER).touch()
+    return work_dir
 
 
 def _wanted_zip_member(name):
-    """Only notebooks are extracted; macOS metadata and Jupyter
-    checkpoint copies are ignored."""
+    """Only notebooks and .py files are extracted; macOS metadata and
+    Jupyter checkpoint copies are ignored."""
     parts = Path(name).parts
     return (
-        name.lower().endswith(".ipynb")
+        name.lower().endswith(SUBMISSION_SUFFIXES)
         and "__MACOSX" not in parts
         and ".ipynb_checkpoints" not in parts
         and not Path(name).name.startswith("._")
     )
 
 
-def extract_zip_submissions(submissions_dir):
-    """Extracts the notebooks from every .zip in the submissions directory
-    and prints a short summary. Runs in every mode."""
-    print("Step 0: Extracting zipped submissions...")
+def _submission_files(base_dir):
+    return sorted(
+        p for p in Path(base_dir).rglob("*")
+        if p.is_file() and p.suffix.lower() in SUBMISSION_SUFFIXES
+        and ".ipynb_checkpoints" not in p.parts
+    )
+
+
+def collect_submissions(submissions_dir, unzip_dir, force=False):
+    """Extracts notebooks and .py files from every zip into the work
+    folder, prints a short summary and returns the source files as a list
+    of (source_path, relative_path). relative_path is where the file
+    lives in the student's folder; files from a zip get
+    "<zip name>_unzipped/" in their path."""
+    print("Step 0: Collecting submissions and extracting zips...")
     submissions_dir = Path(submissions_dir)
     students = sorted(p.name for p in submissions_dir.iterdir() if p.is_dir())
 
-    def students_with_notebooks(include_extracted):
-        found = set()
-        for nb in submissions_dir.rglob("*.ipynb"):
-            if include_extracted or not _is_extracted_copy(nb.relative_to(submissions_dir)):
-                found.add(student_of(nb, submissions_dir))
-        return found
+    sources = [(p, p.relative_to(submissions_dir)) for p in _submission_files(submissions_dir)]
+    before = {rel.parts[0] for _, rel in sources}
 
-    before = students_with_notebooks(include_extracted=False)
+    # Same-named .py next to a notebook: older versions of this script
+    # wrote converted files into the submissions folder.
+    twins = [p for p, _ in sources if p.suffix.lower() == ".py" and p.with_suffix(".ipynb").exists()]
 
-    zips = sorted(
-        p for p in submissions_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() == ".zip"
-        and not _is_extracted_copy(p.relative_to(submissions_dir))
-    )
+    zips = sorted(p for p in submissions_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".zip")
     zip_students = {student_of(z, submissions_dir) for z in zips}
-    extracted = 0
-    zips_without_notebook = []
+    zips_without_submission = []
     broken_zips = []
+    from_zips = 0
 
     for z in zips:
-        dest = z.parent / f"{z.stem}{UNZIP_SUFFIX}"
-        dest_resolved = dest.resolve()
+        rel_dest = z.parent.relative_to(submissions_dir) / f"{z.stem}{UNZIP_SUFFIX}"
+        dest = (Path(unzip_dir) / rel_dest).resolve()
         try:
             with zipfile.ZipFile(z) as zf:
                 members = [m for m in zf.infolist()
                            if not m.is_dir() and _wanted_zip_member(m.filename)]
                 if not members:
-                    zips_without_notebook.append(z)
+                    zips_without_submission.append(z)
                     continue
                 for m in members:
                     target = (dest / m.filename).resolve()
                     # Refuse paths that would escape the destination folder.
-                    if not target.is_relative_to(dest_resolved):
+                    if not target.is_relative_to(dest):
                         print(f"    WARNING: skipped unsafe path {m.filename!r} in {z.name}")
                         continue
-                    if target.exists():
-                        continue  # already extracted in an earlier run
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(m) as src, open(target, "wb") as out:
-                        shutil.copyfileobj(src, out)
-                    extracted += 1
+                    if force or not target.exists() or target.stat().st_mtime < z.stat().st_mtime:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(m) as src, open(target, "wb") as out:
+                            shutil.copyfileobj(src, out)
+                    sources.append((target, rel_dest / target.relative_to(dest)))
+                    from_zips += 1
         except zipfile.BadZipFile:
             broken_zips.append(z)
 
-    after = students_with_notebooks(include_extracted=True)
-    gained = after - before
+    after = {rel.parts[0] for _, rel in sources}
 
     print(f"--> Student folders: {len(students)}")
-    print(f"--> Students who submitted a zip: {len(zip_students)} ({len(zips)} zip file(s))")
-    print(
-        f"--> Notebooks newly extracted: {extracted} "
-        f"(students who only had their notebook inside a zip: {len(gained)})"
-    )
-    if zips_without_notebook:
-        print(f"--> Zips without any notebook: {len(zips_without_notebook)}")
-        for z in zips_without_notebook:
+    print(f"--> Students who submitted a zip: {len(zip_students)} ({len(zips)} zip file(s), "
+          f"{from_zips} notebook/.py file(s) inside)")
+    if zips_without_submission:
+        print(f"--> Zips without any notebook or .py file: {len(zips_without_submission)}")
+        for z in zips_without_submission:
             print(f"      - {student_of(z, submissions_dir)}: {z.name}")
     if broken_zips:
         print(f"--> Unreadable zips: {len(broken_zips)}")
         for z in broken_zips:
             print(f"      - {student_of(z, submissions_dir)}: {z.name}")
-    print(f"--> Students with a notebook: {len(before)} before unzipping, {len(after)} after")
+    print(f"--> Students with a notebook or .py file: {len(before)} before unzipping, {len(after)} after")
     missing = [s for s in students if s not in after]
     if missing:
-        print(f"--> Students without any notebook (not checked): {len(missing)}")
+        print(f"--> Students without any notebook or .py file (not checked): {len(missing)}")
         for s in missing:
             files = ", ".join(sorted(p.name for p in (submissions_dir / s).iterdir())) or "empty folder"
             print(f"      - {s}: {files}")
+    if twins:
+        print(
+            f"--> NOTE: {len(twins)} .py file(s) have the same name as a notebook next to them. "
+            "Both are checked. If these .py files were written by an older version of this "
+            "script (it used to save conversions into the submissions folder), delete them."
+        )
+    return sources
+
+
+EMBEDDED_IMAGE_PATTERNS = [
+    re.compile(r"!\[[^\]\n]*\]\(\s*data:[^)\s]*\)"),                 # ![x](data:...)
+    re.compile(r"<img\b[^>]*?src\s*=\s*[\"']data:[^\"']*[\"'][^>]*>", re.I),  # <img src="data:...">
+    re.compile(r"data:image/[\w.+-]+;base64,[A-Za-z0-9+/=]{100,}"),     # anything left over
+]
+
+
+def strip_embedded_images(text):
+    """Removes images pasted into markdown cells (stored as long base64
+    strings). Returns (text, number_of_images_removed)."""
+    removed = 0
+    for pattern in EMBEDDED_IMAGE_PATTERNS:
+        text, n = pattern.subn("", text)
+        removed += n
+    return text, removed
+
+
+def clean_jupyter_noise(text):
+    """Removes the '# In[...]:' lines that break boilerplate matching."""
+    return re.sub(r"# In\[.*?\]:\n", "", text)
+
+
+def convert_notebook(nb_path, output_format):
+    from nbconvert import MarkdownExporter, ScriptExporter
+    exporter = MarkdownExporter() if output_format == "md" else ScriptExporter()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # e.g. "IPython is needed to transform IPython syntax"
+        body, _ = exporter.from_filename(str(nb_path))
+    if output_format == "py":
+        body = clean_jupyter_noise(body)
+    return body
+
+
+def to_detection_text(src, output_format, converted_dir, rel, force):
+    """Returns (text, prepared_relative_path) for one source file.
+    Notebooks are converted (cached in converted_dir) and named
+    "<name>.ipynb.<format>"; a submitted .py is used as is in py mode and
+    wrapped in a python code block ("<name>.py.md") in md mode."""
+    if src.suffix.lower() == ".ipynb":
+        out_rel = rel.with_name(rel.name + f".{output_format}")
+        cache = Path(converted_dir) / out_rel
+        if force or not cache.exists() or cache.stat().st_mtime < src.stat().st_mtime:
+            text = convert_notebook(src, output_format)
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(text, encoding="utf-8")
+        return cache.read_text(encoding="utf-8"), out_rel
+
+    text = src.read_text(encoding="utf-8", errors="replace")
+    if output_format == "md":
+        return f"```python\n{text}\n```\n", rel.with_name(rel.name + ".md")
+    return text, rel
+
+
+def prepare_files(sources, boilerplate_dir, work_dir, output_format="py", force_reconvert=False):
+    """Converts everything into work_dir/prepared/{submissions,boilerplate}
+    and returns those two folders."""
+    kind = "Markdown" if output_format == "md" else "Scripts"
+    print(f"Step 1: Converting to {kind}{' (FORCE MODE)' if force_reconvert else ''}...")
+
+    skeleton_notebooks = list(Path(boilerplate_dir).glob("*.ipynb"))
+    if len(skeleton_notebooks) != 1:
+        print(f"ERROR: Expected exactly 1 .ipynb in {boilerplate_dir}, but found {len(skeleton_notebooks)}.")
+        sys.exit(1)
+
+    converted_dir = work_dir / "converted"
+    prepared = work_dir / "prepared"
+    if prepared.exists():
+        shutil.rmtree(prepared)  # only ever inside the marked work folder
+    prepared_subs = prepared / "submissions"
+    prepared_bp = prepared / "boilerplate"
+    prepared_bp.mkdir(parents=True)
+
+    skeleton = skeleton_notebooks[0]
+    bp_text = strip_embedded_images(convert_notebook(skeleton, output_format))[0]
+    (prepared_bp / f"{skeleton.name}.{output_format}").write_text(bp_text, encoding="utf-8")
+
+    failed = []
+    images_removed = 0
+    files_with_images = 0
+    for src, rel in tqdm(sources, desc="Converting & Cleaning", unit="file", leave=True):
+        try:
+            text, out_rel = to_detection_text(src, output_format, converted_dir, rel, force_reconvert)
+        except Exception:
+            failed.append(rel)  # e.g. corrupted or empty notebook file
+            continue
+        text, n = strip_embedded_images(text)
+        if n:
+            images_removed += n
+            files_with_images += 1
+        target = prepared_subs / out_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    print(f"--> Prepared {len(sources) - len(failed)} file(s) in {prepared_subs}")
+    if images_removed:
+        print(f"--> Removed {images_removed} pasted image(s) from {files_with_images} file(s)")
+    if failed:
+        print(f"--> Could not convert {len(failed)} file(s) (not checked):")
+        for rel in failed:
+            print(f"      - {rel.parts[0]}: {Path(*rel.parts[1:])}")
+
+    return prepared_subs, prepared_bp
 
 
 def select_files_for_detection(submissions_dir, boilerplate_dir, output_format, min_own_tokens):
@@ -141,6 +269,8 @@ def select_files_for_detection(submissions_dir, boilerplate_dir, output_format, 
     if min_own_tokens <= 0:
         print("Step 1.7: Near-empty filter disabled (--min-own-tokens 0).")
         return files
+    if not files:
+        return files
 
     kept = [f for f in files if sizes[f] >= min_own_tokens]
     skipped = sorted((f for f in files if sizes[f] < min_own_tokens), key=lambda f: sizes[f])
@@ -158,6 +288,18 @@ def select_files_for_detection(submissions_dir, boilerplate_dir, output_format, 
         )
     for f in skipped:
         print(f"      - skipped {student_of(f, submissions_dir)} ({sizes[f]} tokens)")
+
+    # Suggest a lower threshold when the submissions are generally short
+    # (e.g. only one small exercise kept) or many of them were skipped.
+    median_all = statistics.median(sizes.values())
+    if len(skipped) > 0.1 * len(files) or median_all < 3 * min_own_tokens:
+        suggestion = max(10, int(round(median_all / 5, -1)))
+        if suggestion < min_own_tokens:
+            print(
+                f"--> HINT: the submissions are short (median {int(median_all)} tokens of own code) "
+                f"and {len(skipped)} of {len(files)} were skipped. If you kept only short exercises, "
+                f"try a lower threshold, e.g. --min-own-tokens {suggestion}."
+            )
     return kept
 
 
@@ -205,85 +347,6 @@ def apply_report_filters(detector, submissions_dir, min_token_overlap, min_both_
     )
     print(f"--> Pairs in report: {shown}")
 
-
-def clean_jupyter_noise(filepath):
-    """Removes the '# In[...]:' lines that break boilerplate matching."""
-    try:
-        with open(filepath, 'r', encoding='utf-8') as f:
-            content = f.read()
-        
-        # Regex to strip "# In[9]:", "# In[ ]:", etc.
-        cleaned_content = re.sub(r'# In\[.*?\]:\n', '', content)
-        
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(cleaned_content)
-    except Exception as e:
-        pass # Skip if file can't be read
-
-def prepare_files(submissions_dir, boilerplate_dir, output_format="py", force_reconvert=False):
-    if output_format == "md":
-        print(f"Step 1: Converting Notebooks to Markdown{' (FORCE MODE)' if force_reconvert else ''}...")
-    else:
-        print(f"Step 1: Converting Notebooks to Scripts{' (FORCE MODE)' if force_reconvert else ''}...")
-    
-    # 1. Convert and clean the skeleton file
-    skeleton_notebooks = list(Path(boilerplate_dir).glob("*.ipynb"))
-    if not skeleton_notebooks:
-        print(f"ERROR: No .ipynb file found in {boilerplate_dir}.")
-        sys.exit(1)
-    if len(skeleton_notebooks) > 1:
-        print(
-            f"ERROR: Expected exactly 1 .ipynb in {boilerplate_dir}, "
-            f"but found {len(skeleton_notebooks)}."
-        )
-        sys.exit(1)
-
-    skeleton_path = skeleton_notebooks[0]
-
-    if output_format == "md":
-        target_suffix = ".md"
-        convert_to = "markdown"
-    else:
-        target_suffix = ".py"
-        convert_to = "script"
-
-    skeleton_target = skeleton_path.with_suffix(target_suffix)
-    if force_reconvert or not skeleton_target.exists():
-        subprocess.run(
-            ["jupyter", "nbconvert", "--to", convert_to, str(skeleton_path)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
-        )
-
-    if output_format == "py":
-        clean_jupyter_noise(skeleton_target) # Only needed for python conversion
-
-    # 2. Find and convert student files
-    notebooks = list(Path(submissions_dir).rglob("*.ipynb"))
-    if not notebooks:
-        print(f"No .ipynb files found in {submissions_dir}")
-        return False
-
-    failed = []
-    for nb in tqdm(notebooks, desc="Converting & Cleaning", unit="file", leave=True):
-        target_file = nb.with_suffix(target_suffix)
-        if force_reconvert or not target_file.exists():
-            try:
-                subprocess.run(
-                    ["jupyter", "nbconvert", "--to", convert_to, str(nb)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
-                )
-            except subprocess.CalledProcessError:
-                failed.append(nb)  # e.g. corrupted or empty notebook file
-                continue
-        if output_format == "py":
-            clean_jupyter_noise(target_file) # Only needed for python conversion
-
-    if failed:
-        print(f"--> Could not convert {len(failed)} notebook(s) (not checked):")
-        for nb in failed:
-            print(f"      - {student_of(nb, submissions_dir)}: {nb.relative_to(submissions_dir)}")
-
-    return True
 
 def run_detection(
     submissions_dir,
@@ -455,42 +518,59 @@ def parse_args():
              "least this value, e.g. 0.5 (default: 0 = no limit)."
     )
     parser.add_argument(
+        "--work-dir",
+        default=None,
+        help="Folder for unzipped, converted and filtered copies. The original "
+             "submissions are never changed (default: 'plagiarism_work' next to "
+             "the submissions folder)."
+    )
+    parser.add_argument(
         "--force-reconvert",
         action="store_true",
-        help="Reconvert all notebooks even if .py files already exist."
+        help="Re-extract zips and reconvert all notebooks instead of reusing the "
+             "copies cached in the work folder."
     )
     return parser.parse_args()
 
 if __name__ == "__main__":
     args = parse_args()
-    extract_zip_submissions(args.submissions_dir)
-    prepare_files(
-        submissions_dir=args.submissions_dir,
+    work_dir = setup_work_dir(
+        args.work_dir or Path(args.submissions_dir).resolve().parent / "plagiarism_work",
+        args.submissions_dir,
+        args.boilerplate_dir,
+    )
+    print(f"Work folder: {work_dir} (original submissions are not changed)\n")
+    sources = collect_submissions(
+        args.submissions_dir, work_dir / "unzipped", force=args.force_reconvert
+    )
+    subs_dir, bp_dir = prepare_files(
+        sources,
         boilerplate_dir=args.boilerplate_dir,
+        work_dir=work_dir,
         output_format=args.output_format,
         force_reconvert=args.force_reconvert,
     )
     preprocess_before_detection(
-        submissions_dir=args.submissions_dir,
-        boilerplate_dir=args.boilerplate_dir,
+        submissions_dir=subs_dir,
+        boilerplate_dir=bp_dir,
         output_format=args.output_format,
         keep_exercises_arg=args.keep_exercises,
     )
     subtract_boilerplate_before_detection(
-        submissions_dir=args.submissions_dir,
-        boilerplate_dir=args.boilerplate_dir,
+        submissions_dir=subs_dir,
+        boilerplate_dir=bp_dir,
         output_format=args.output_format,
         subtract_boilerplate=args.subtract_boilerplate,
     )
     files_to_compare = select_files_for_detection(
-        submissions_dir=args.submissions_dir,
-        boilerplate_dir=args.boilerplate_dir,
+        submissions_dir=subs_dir,
+        boilerplate_dir=bp_dir,
         output_format=args.output_format,
         min_own_tokens=args.min_own_tokens,
     )
     run_detection(
-        submissions_dir=args.submissions_dir,
-        boilerplate_dir=args.boilerplate_dir,
+        submissions_dir=subs_dir,
+        boilerplate_dir=bp_dir,
         report_output=args.report_output,
         output_format=args.output_format,
         guarantee_t=args.guarantee_t,

@@ -129,6 +129,11 @@ def remove_boilerplate(text, chunks, line_set):
     kept_lines = []
     line_replacements = 0
     for line in updated.splitlines(keepends=True):
+        # Keep markdown code fences (```python / ```): Copydetect only
+        # compares code that is inside a fence in .md files.
+        if line.strip().startswith("```"):
+            kept_lines.append(line)
+            continue
         if line.strip() in line_set:
             line_replacements += 1
             continue
