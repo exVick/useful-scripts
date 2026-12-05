@@ -2,9 +2,16 @@ import argparse
 import re
 from pathlib import Path
 
+# Matches exercise headings in converted notebooks, in two styles:
+#   HTML:     <h3>Exercise 1</h3>          (any level h1-h6)
+#   Markdown: ## Exercise 1: Title         (level 2-6; in .py files the
+#             markdown line is prefixed with "# ", i.e. "# ## Exercise 1")
+# Level-1 markdown ("# Exercise 1") is deliberately not matched, because in
+# .py files it is indistinguishable from an ordinary code comment.
 EXERCISE_HEADER_RE = re.compile(
-    r'(?im)^[ \t#>*-]*<h3[^>]*>\s*Exercise\s+(\d+)\b.*?</h3>\s*$',
-    re.MULTILINE,
+    r'^[ \t#>*-]*<h([1-6])[^>]*>\s*Exercise\s+(?P<num>\d+)\b.*?</h\1>\s*$'
+    r'|^[ \t>]*(?:#[ \t]+)?#{2,6}[ \t]+Exercise\s+(?P<num_md>\d+)\b.*$',
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -36,7 +43,7 @@ def filter_exercises_from_text(content, keep_exercises):
     found = []
 
     for idx, match in enumerate(matches):
-        exercise_number = int(match.group(1))
+        exercise_number = int(match.group("num") or match.group("num_md"))
         found.append(exercise_number)
 
         start = match.start()
@@ -81,22 +88,61 @@ def preprocess_directory(target_dir, extension, keep_exercises):
     }
 
 
-def subtract_boilerplate_from_submissions(submissions_dir, boilerplate_dir, extension):
+def load_boilerplate(boilerplate_dir, extension):
+    """Reads the converted boilerplate files.
+
+    Returns (files, chunks, line_set): the boilerplate files, their full
+    texts (used for whole-chunk removal) and the set of their non-empty
+    stripped lines (used for line-by-line removal).
+    """
     ext = extension.lstrip(".").lower()
     boilerplate_files = list(Path(boilerplate_dir).rglob(f"*.{ext}"))
-    submission_files = list(Path(submissions_dir).rglob(f"*.{ext}"))
 
-    boilerplate_chunks = []
-    boilerplate_line_set = set()
-
+    chunks = []
+    line_set = set()
     for b_path in boilerplate_files:
         text = b_path.read_text(encoding="utf-8")
         if text.strip():
-            boilerplate_chunks.append(text)
+            chunks.append(text)
             for line in text.splitlines():
                 stripped = line.strip()
                 if stripped:
-                    boilerplate_line_set.add(stripped)
+                    line_set.add(stripped)
+
+    return boilerplate_files, chunks, line_set
+
+
+def remove_boilerplate(text, chunks, line_set):
+    """Removes boilerplate from one text.
+
+    First removes whole boilerplate files that appear verbatim, then every
+    line that is identical (ignoring indentation) to a boilerplate line.
+    Returns (updated_text, chunk_replacements, line_replacements).
+    """
+    updated = text
+    chunk_replacements = 0
+    for chunk in chunks:
+        if chunk in updated:
+            updated = updated.replace(chunk, "\n")
+            chunk_replacements += 1
+
+    kept_lines = []
+    line_replacements = 0
+    for line in updated.splitlines(keepends=True):
+        if line.strip() in line_set:
+            line_replacements += 1
+            continue
+        kept_lines.append(line)
+
+    return "".join(kept_lines), chunk_replacements, line_replacements
+
+
+def subtract_boilerplate_from_submissions(submissions_dir, boilerplate_dir, extension):
+    ext = extension.lstrip(".").lower()
+    boilerplate_files, boilerplate_chunks, boilerplate_line_set = load_boilerplate(
+        boilerplate_dir, ext
+    )
+    submission_files = list(Path(submissions_dir).rglob(f"*.{ext}"))
 
     if not boilerplate_chunks:
         return {
@@ -116,23 +162,9 @@ def subtract_boilerplate_from_submissions(submissions_dir, boilerplate_dir, exte
 
     for s_path in submission_files:
         original = s_path.read_text(encoding="utf-8")
-        updated = original
-        chunk_replacements = 0
-
-        for chunk in boilerplate_chunks:
-            if chunk in updated:
-                updated = updated.replace(chunk, "\n")
-                chunk_replacements += 1
-
-        kept_lines = []
-        line_replacements = 0
-        for line in updated.splitlines(keepends=True):
-            if line.strip() in boilerplate_line_set:
-                line_replacements += 1
-                continue
-            kept_lines.append(line)
-
-        updated = "".join(kept_lines)
+        updated, chunk_replacements, line_replacements = remove_boilerplate(
+            original, boilerplate_chunks, boilerplate_line_set
+        )
 
         processed += 1
         total_chunk_replacements += chunk_replacements

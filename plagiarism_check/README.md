@@ -38,15 +38,44 @@ Keep the environment activated when running the scripts, so the `jupyter` comman
 ## How the pipeline works
 
 Sequence in the main script:
-1) Full conversion from .ipynb to .py or .md.
+0) Zipped submissions are unzipped (always). Only notebooks are extracted, into
+   a folder next to the zip (`A1.zip` -> `A1_unzipped/`). A summary shows how
+   many students submitted a zip and how many students have a notebook before
+   and after unzipping, and lists students without any notebook.
+1) Full conversion from .ipynb to .py or .md. Notebooks that cannot be
+   converted (e.g. corrupted files) are listed and skipped.
 2) Optional keep-exercises filtering, which rewrites the converted files in place.
 3) Optional subtract-boilerplate, which rewrites the converted submission files in place.
-4) Copydetect runs on the final, rewritten files and generates the report.
+4) Near-empty submissions are skipped (see --min-own-tokens), with a short summary.
+5) Copydetect runs on the final, rewritten files and generates the report.
+   Pairs of files from the same student are never listed. Optional filters
+   (--min-token-overlap, --min-both-similarity) hide further pairs.
 
 Important details:
 - Conversion only runs if the target .py/.md file does not exist, unless --force-reconvert is used.
 - keep-exercises filtering happens after conversion, not during conversion.
 - subtract-boilerplate runs after keep-exercises and mutates the same converted submission files.
+- Every file with the chosen extension (.py or .md) in the submissions folder is
+  compared, whether it came from a notebook or not. With `--output-format py`, a
+  .py file a student handed in is treated like a converted notebook. If a
+  student's `X.py` sits next to their `X.ipynb`, the student's own `X.py` is used
+  instead of converting the notebook, unless --force-reconvert is set, which
+  overwrites it. With `--output-format md`, submitted .py files are ignored.
+
+## Reading the report
+
+Copydetect compares code after normalising it: comments and whitespace are
+dropped and every variable, function or object name becomes a single
+placeholder. A *token* is one character of this normalised code, so
+`model.W = np.random.uniform(-0.01, 0.01, (I, D))` is about 30 tokens.
+
+Every pair has two similarity percentages, one per file: the share of file A's
+tokens that also appear in file B, and the share of file B's tokens that appear
+in file A. "100% / 30%" means all of A's code is found in B, but that is only
+30% of B, because B is longer. This usually happens when A is very short (e.g.
+only one small exercise solved) or when A copied only part of B. Copydetect lists
+a pair when either percentage is above --display-t. Use --min-both-similarity
+to require both.
 
 ## CLI arguments (detect_plagiarism.py)
 
@@ -81,6 +110,19 @@ Optional:
   If guarantee-t < noise-t, guarantee-t is bumped up to noise-t.
 - --display-t 0.85
   Similarity threshold shown in the report. Default: 0.85.
+  A pair is listed if either file's similarity is above it.
+- --min-own-tokens 150
+  Skip submissions with fewer tokens of own code than this. Own code is what
+  remains after removing the boilerplate (measured in memory in both modes;
+  files are not changed). Default: 150. Use 0 to disable. The skipped students
+  are printed. Lower it when you keep only one or two short exercises.
+- --min-token-overlap 0
+  Only list pairs that share at least this many tokens. Default: 0 (off).
+  (--noise-t and --guarantee-t only set the minimum length of a single
+  matching segment, not the total shared amount.)
+- --min-both-similarity 0
+  Only list pairs where both files' similarity is at least this value,
+  e.g. 0.5. Default: 0 (off).
 - --force-reconvert
   Always reconvert .ipynb to .py/.md, even if converted files already exist.
 
@@ -96,6 +138,9 @@ Standalone preprocessing script usage:
 
 Main pipeline usage example:
 `python detect_plagiarism.py --submissions-dir "/path/submissions" --boilerplate-dir "/path/boilerplate" --report-output "/path/report.html" --output-format md --keep-exercises 1,4`
+
+Recommended setup (own boilerplate subtraction, both files must be similar):
+`python detect_plagiarism.py --submissions-dir "/path/submissions" --boilerplate-dir "/path/boilerplate" --report-output "/path/report.html" --keep-exercises 3,4,5 --subtract-boilerplate --min-both-similarity 0.5 --force-reconvert`
 
 With uv, prefix the commands with `uv run`, e.g.
 `uv run python detect_plagiarism.py --submissions-dir ...`
