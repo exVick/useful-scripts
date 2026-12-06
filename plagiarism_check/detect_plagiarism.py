@@ -153,14 +153,27 @@ EMBEDDED_IMAGE_PATTERNS = [
 ]
 
 
-def strip_embedded_images(text):
-    """Removes images pasted into markdown cells (stored as long base64
-    strings). Returns (text, number_of_images_removed)."""
-    removed = 0
+# Any other image reference: ![alt](file.png) or <img src="...">. In .md
+# files Copydetect turns these into tokens (alt text, file name), so e.g.
+# nbconvert's plot references "![jpeg](output_3_0.jpg)" would match between
+# all students with plots. Images are compared by find_duplicate_images.py.
+IMAGE_LINK_PATTERNS = [
+    re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)"),
+    re.compile(r"<img\b[^>]*>", re.I),
+]
+
+
+def strip_images(text):
+    """Removes images and image references from a converted file.
+    Returns (text, embedded_images_removed, image_links_removed)."""
+    embedded = links = 0
     for pattern in EMBEDDED_IMAGE_PATTERNS:
         text, n = pattern.subn("", text)
-        removed += n
-    return text, removed
+        embedded += n
+    for pattern in IMAGE_LINK_PATTERNS:
+        text, n = pattern.subn("", text)
+        links += n
+    return text, embedded, links
 
 
 def clean_jupyter_noise(text):
@@ -219,29 +232,33 @@ def prepare_files(sources, boilerplate_dir, work_dir, output_format="py", force_
     prepared_bp.mkdir(parents=True)
 
     skeleton = skeleton_notebooks[0]
-    bp_text = strip_embedded_images(convert_notebook(skeleton, output_format))[0]
+    bp_text = strip_images(convert_notebook(skeleton, output_format))[0]
     (prepared_bp / f"{skeleton.name}.{output_format}").write_text(bp_text, encoding="utf-8")
 
     failed = []
-    images_removed = 0
-    files_with_images = 0
+    embedded_removed = links_removed = files_with_images = 0
     for src, rel in tqdm(sources, desc="Converting & Cleaning", unit="file", leave=True):
         try:
             text, out_rel = to_detection_text(src, output_format, converted_dir, rel, force_reconvert)
         except Exception:
             failed.append(rel)  # e.g. corrupted or empty notebook file
             continue
-        text, n = strip_embedded_images(text)
-        if n:
-            images_removed += n
+        text, n_embedded, n_links = strip_images(text)
+        if n_embedded or n_links:
+            embedded_removed += n_embedded
+            links_removed += n_links
             files_with_images += 1
         target = prepared_subs / out_rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
 
     print(f"--> Prepared {len(sources) - len(failed)} file(s) in {prepared_subs}")
-    if images_removed:
-        print(f"--> Removed {images_removed} pasted image(s) from {files_with_images} file(s)")
+    if files_with_images:
+        print(
+            f"--> Removed {embedded_removed} pasted image(s) and {links_removed} image reference(s) "
+            f"(e.g. plots) from {files_with_images} file(s). Images are not compared here; "
+            f"use find_duplicate_images.py to find copied images."
+        )
     if failed:
         print(f"--> Could not convert {len(failed)} file(s) (not checked):")
         for rel in failed:
@@ -286,8 +303,8 @@ def select_files_for_detection(submissions_dir, boilerplate_dir, output_format, 
             f"--> Own code in compared files: min {min(kept_sizes)}, "
             f"median {int(statistics.median(kept_sizes))}, max {max(kept_sizes)} tokens"
         )
-    for f in skipped:
-        print(f"      - skipped {student_of(f, submissions_dir)} ({sizes[f]} tokens)")
+    # for f in skipped:
+        # print(f"      - skipped {student_of(f, submissions_dir)} ({sizes[f]} tokens)")
 
     # Suggest a lower threshold when the submissions are generally short
     # (e.g. only one small exercise kept) or many of them were skipped.

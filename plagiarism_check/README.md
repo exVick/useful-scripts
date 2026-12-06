@@ -51,9 +51,12 @@ Sequence in the main script:
    folder, plus the .ipynb and .py files inside zips (always, in every mode).
    A summary shows how many students submitted a zip, how many students have a
    notebook or .py file before and after unzipping, and lists students without any.
-1) Notebooks are converted to .py or .md. Images pasted into markdown cells
-   (long base64 strings) are removed. Files that cannot be converted (e.g.
-   corrupted notebooks) are listed and skipped.
+1) Notebooks are converted to .py or .md. All images are removed from the
+   copies: pasted images (long base64 strings) and image references such as
+   `![jpeg](output_3_0.jpg)` (plots in .md output) or `<img ...>`. Copydetect
+   would otherwise match their alt texts and file names between students.
+   Use find_duplicate_images.py to compare the images themselves. Files that
+   cannot be converted (e.g. corrupted notebooks) are listed and skipped.
 2) Optional keep-exercises filtering of the prepared copies.
 3) Optional subtract-boilerplate on the prepared copies.
 4) Near-empty submissions are skipped (see --min-own-tokens), with a short
@@ -166,3 +169,33 @@ Recommended setup (own boilerplate subtraction, both files must be similar):
 
 With uv, prefix the commands with `uv run`, e.g.
 `uv run python detect_plagiarism.py --submissions-dir ...`
+
+## Finding copied images (find_duplicate_images.py)
+
+Copydetect only compares code. Use this separate script to find images that
+are **byte-identical** in two or more students' submissions, such as the same
+pasted screenshot or the same photo of a handwritten solution. It checks:
+- images pasted into markdown cells (Jupyter cell attachments and embedded
+  `data:image/...;base64,...` strings, e.g. from Colab),
+- image files handed in next to the notebook or inside a zip (zips are read
+  directly, nothing is extracted),
+- with `--include-outputs`, also images in code cell outputs (plots). Identical
+  code can produce identical plots, so treat these matches with care.
+
+The submissions folder is only read, never changed. Images from the same student
+(e.g. a notebook handed in both plainly and inside a zip) are not reported.
+Only exact copies are found. A re-saved, cropped or re-compressed image has
+different bytes and is not detected.
+
+Arguments:
+- --submissions-dir (required): folder with one subfolder per student.
+- --boilerplate-dir: images that also appear here (e.g. figures in the
+  assignment notebook) are ignored.
+- --report-output: write an HTML report with previews of the duplicate images.
+- --include-outputs: also compare code cell output images.
+- --min-bytes 1024: ignore tiny images (icons etc.).
+- --common-threshold 5: images shared by this many students or more are listed
+  separately as probably common material (e.g. a lecture slide).
+
+Example:
+`uv run python find_duplicate_images.py --submissions-dir "/path/submissions" --boilerplate-dir "/path/boilerplate" --report-output "/path/duplicate_images.html"`
